@@ -379,10 +379,21 @@ class App(ctk.CTk):
         self.geometry("1100x760")
         self.minsize(900, 620)
 
+        # Иконка приложения (в exe подтягивается из _MEIPASS / рядом с exe)
+        try:
+            base = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+            for cand in (base / "assets" / "app.ico", base / "app.ico"):
+                if cand.exists():
+                    self.iconbitmap(str(cand))
+                    break
+        except Exception:
+            pass
+
         self.topology = detect_topology()
         self.log_lines: list[str] = []
         self.applied_backups: dict = {}   # path -> {name: oldvalue}
         self.running = True
+        self.pending_game_path: str | None = None
 
         self._build_ui()
         self._refresh_processes()
@@ -409,12 +420,14 @@ class App(ctk.CTk):
         # Табы
         self.tabs = ctk.CTkTabview(self, anchor="nw")
         self.tabs.pack(fill="both", expand=True, padx=10, pady=4)
+        self.tab_quick    = self.tabs.add("🚀 Быстрый старт")
         self.tab_affinity = self.tabs.add("🎯 Привязка к ядрам")
         self.tab_tweaks   = self.tabs.add("🔧 Системные твики")
         self.tab_services = self.tabs.add("🧹 Службы и фон")
         self.tab_profiles = self.tabs.add("💾 Профили")
         self.tab_log      = self.tabs.add("📋 Журнал")
 
+        self._build_quick_tab()
         self._build_affinity_tab()
         self._build_tweaks_tab()
         self._build_services_tab()
@@ -424,6 +437,106 @@ class App(ctk.CTk):
         # Статус-бар
         self.status = ctk.CTkLabel(self, text="Готов", anchor="w")
         self.status.pack(fill="x", padx=12, pady=(0, 6))
+
+    # --------- Tab 0: быстрый старт ---------- #
+
+    def _build_quick_tab(self):
+        f = self.tab_quick
+        ctk.CTkLabel(f, text="Оптимизация в один клик",
+                     font=ctk.CTkFont(size=24, weight="bold")).pack(pady=(18, 2))
+        ctk.CTkLabel(f,
+                     text="Программа применит все безопасные игровые настройки Windows и подготовит систему для игр.\n"
+                          "Все изменения автоматически сохраняются — их можно отменить кнопкой «Восстановить всё».",
+                     justify="center").pack(pady=(0, 10))
+
+        big = ctk.CTkButton(f, text="🚀  ОПТИМИЗИРОВАТЬ ВСЁ И ЗАПУСТИТЬ ИГРУ",
+                            height=64, corner_radius=14,
+                            font=ctk.CTkFont(size=20, weight="bold"),
+                            fg_color="#2fa572", hover_color="#278a5f",
+                            command=self._quick_optimize)
+        big.pack(pady=12, padx=40, fill="x")
+
+        row = ctk.CTkFrame(f, fg_color="transparent")
+        row.pack(fill="x", padx=40, pady=4)
+        ctk.CTkButton(row, text="🎮 Выбрать exe игры (привязать после запуска)",
+                      command=self._pick_game_exe).pack(side="left", expand=True, padx=6, fill="x")
+        ctk.CTkButton(row, text="♻ Отменить все изменения",
+                      fg_color="#8a2b2b", hover_color="#a63636",
+                      command=self._restore_all).pack(side="left", expand=True, padx=6, fill="x")
+
+        steps = ctk.CTkFrame(f)
+        steps.pack(fill="both", expand=True, padx=40, pady=14)
+        ctk.CTkLabel(steps, text="Что делает «Оптимизировать всё»:",
+                     font=ctk.CTkFont(weight="bold")).pack(anchor="w", padx=14, pady=(10, 2))
+        for line in (
+            "• Схема питания «Максимальная производительность», ядра не паркуются",
+            "• Игровой режим Windows включён, запись Game DVR выключена",
+            "• Точность системного таймера повышена до 0.5 мс (меньше задержки)",
+            "• Отключены телеметрия, снапление дисков и сетевое дросселирование",
+            "• Фоновые службы (SysMain, поиск, Xbox-фон) переводятся в ручной запуск",
+            "• Игровой процесс закрепляется на быстрых P-ядрах, фон — на E-ядрах",
+        ):
+            ctk.CTkLabel(steps, text=line, anchor="w").pack(anchor="w", padx=20, pady=1)
+
+        self.quick_status = ctk.CTkLabel(f, text="", font=ctk.CTkFont(weight="bold"))
+        self.quick_status.pack(pady=(0, 10))
+
+    def _quick_optimize(self):
+        if not IS_WINDOWS:
+            self._log("Быстрая оптимизация доступна только под Windows.")
+            return
+        self.quick_status.configure(text="⏳ Применяю оптимизации…")
+        self.update_idletasks()
+
+        def worker():
+            try:
+                for fn in (self._tweak_power, self._tweak_gamemode, self._tweak_timer,
+                           self._tweak_net_throttle, self._tweak_disk_sleep,
+                           self._tweak_idle_bias, self._disable_services):
+                    try:
+                        fn()
+                    except Exception as e:
+                        self._log(f"Ошибка твика {fn.__name__}: {e}")
+                self._bind_background_once()
+                if self.pending_game_path:
+                    self._launch_and_bind_game(self.pending_game_path)
+                self._log("✔ Быстрая оптимизация завершена.")
+            finally:
+                self.after(0, lambda: self.quick_status.configure(
+                    text="✔ Готово! Можно запускать игру."))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _pick_game_exe(self):
+        try:
+            from tkinter import filedialog
+            path = filedialog.askopenfilename(
+                title="Выберите .exe игры",
+                filetypes=[("Программы", "*.exe"), ("Все файлы", "*.*")])
+            if path:
+                self.pending_game_path = path
+                name = Path(path).name
+                self._log(f"Игра выбрана: {name}. Нажмите «Оптимизировать всё» или кнопку ниже.")
+                self.quick_status.configure(text=f"🎮 Выбрана игра: {name}")
+        except Exception as e:
+            self._log(f"Не удалось открыть диалог выбора: {e}")
+
+    def _launch_and_bind_game(self, exe_path: str):
+        """Запускает игру и закрепляет её на P-ядрах с приоритетом High."""
+        import subprocess as sp
+        try:
+            p = sp.Popen([exe_path], cwd=str(Path(exe_path).parent))
+            time.sleep(2.0)
+            perf = self.topology.performance_cores or self.topology.all_logical
+            mask = WinAPI.cpu_list_to_mask(perf)
+            if WinAPI.set_process_affinity_mask(p.pid, mask):
+                WinAPI.set_priority(p.pid, PRIORITY_LEVELS.get("High", 0x80))
+                self._log(f"✔ Игра {Path(exe_path).name} (PID {p.pid}) закреплена на ядрах "
+                          f"{WinAPI.mask_to_cpu_list(mask)} с приоритетом High")
+            else:
+                self._log("Не удалось установить аффинити игры (возможно, нужны права админа).")
+        except Exception as e:
+            self._log(f"Ошибка запуска игры: {e}")
 
     # --------- Tab 1: привязка к ядрам ---------- #
 
